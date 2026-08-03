@@ -672,7 +672,9 @@ async fn start_ldk() {
 
 	// Step 5: Initialize Persistence
 	let fs_store = Arc::new(FilesystemStore::new(ldk_data_dir.clone().into()));
-	let persister = MonitorUpdatingPersisterAsync::new(
+	// Note that we put the persister in an `Arc` only so that we can use the parallel monitor read
+	// below - `ChainMonitor` wants it by value, so we unwrap it again straight after.
+	let persister = Arc::new(MonitorUpdatingPersisterAsync::new(
 		Arc::clone(&fs_store),
 		TokioSpawner,
 		Arc::clone(&logger),
@@ -681,16 +683,27 @@ async fn start_ldk() {
 		Arc::clone(&keys_manager),
 		Arc::clone(&bitcoind_client),
 		Arc::clone(&bitcoind_client),
-	);
+	));
 	// Alternatively, you can use the `FilesystemStore` as a `Persist` directly, at the cost of
 	// larger `ChannelMonitor` update writes (but no deletion or cleanup):
 	//let persister = Arc::clone(&fs_store);
 
 	// Step 6: Read ChannelMonitor state from disk
-	let mut channelmonitors = persister.read_all_channel_monitors_with_updates().await.unwrap();
+	// Deserializing the `ChannelMonitor`s of a busy forwarding node is CPU-bound, so we use the
+	// parallel read which spreads that work across the runtime rather than only parallelizing the
+	// IO.
+	let mut channelmonitors =
+		persister.read_all_channel_monitors_with_updates_parallel().await.unwrap();
 	// If you are using the `FilesystemStore` as a `Persist` directly, use
 	// `lightning::util::persist::read_channel_monitors` like this:
 	// read_channel_monitors(Arc::clone(&persister), Arc::clone(&keys_manager), Arc::clone(&keys_manager)).unwrap();
+
+	// The read above is the only thing which ever clones this `Arc`, and the tasks it spawned have
+	// all completed by the time it returned, so we're guaranteed to be the sole owner here.
+	let persister = match Arc::try_unwrap(persister) {
+		Ok(persister) => persister,
+		Err(_) => panic!("Failed to reclaim the persister after reading ChannelMonitors"),
+	};
 
 	// Step 7: Initialize the ChainMonitor
 	let chain_monitor: Arc<ChainMonitor> = Arc::new(chainmonitor::ChainMonitor::new_async_beta(
