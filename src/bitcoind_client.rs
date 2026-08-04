@@ -1,29 +1,28 @@
 use crate::convert::{
 	BlockchainInfo, FeeResponse, FundedTx, ListUnspentResponse, MempoolMinFeeResponse, NewAddress,
-	RawTx, SignedTx,
+	RawTx, SignedTx, WalletTx,
 };
 use crate::disk::FilesystemLogger;
 use crate::hex_utils;
 use base64;
 use bitcoin::address::Address;
-use bitcoin::blockdata::constants::WITNESS_SCALE_FACTOR;
 use bitcoin::blockdata::script::ScriptBuf;
 use bitcoin::blockdata::transaction::Transaction;
 use bitcoin::consensus::{encode, Decodable, Encodable};
 use bitcoin::hash_types::{BlockHash, Txid};
 use bitcoin::hashes::Hash;
-use bitcoin::key::XOnlyPublicKey;
+use bitcoin::key::{TweakedPublicKey, XOnlyPublicKey};
 use bitcoin::psbt::Psbt;
-use bitcoin::{Network, OutPoint, TxOut, WPubkeyHash};
-use lightning::chain::chaininterface::{BroadcasterInterface, ConfirmationTarget, FeeEstimator};
-use lightning::events::bump_transaction::{Utxo, WalletSource};
+use bitcoin::{Network, OutPoint, WPubkeyHash};
+use lightning::chain::chaininterface::{
+	BroadcasterInterface, ConfirmationTarget, FeeEstimator, TransactionType,
+};
 use lightning::log_error;
 use lightning::sign::ChangeDestinationSource;
-use lightning::util::async_poll::AsyncResult;
 use lightning::util::logger::Logger;
-use lightning_block_sync::http::HttpEndpoint;
+use lightning::util::wallet_utils::{Utxo, WalletSource};
 use lightning_block_sync::rpc::RpcClient;
-use lightning_block_sync::{AsyncBlockSourceResult, BlockData, BlockHeaderData, BlockSource};
+use lightning_block_sync::{BlockData, BlockHeaderData, BlockSource, BlockSourceResult};
 use serde_json;
 use std::collections::HashMap;
 use std::future::Future;
@@ -49,33 +48,40 @@ pub struct BitcoindClient {
 impl BlockSource for BitcoindClient {
 	fn get_header<'a>(
 		&'a self, header_hash: &'a BlockHash, height_hint: Option<u32>,
-	) -> AsyncBlockSourceResult<'a, BlockHeaderData> {
-		Box::pin(async move { self.bitcoind_rpc_client.get_header(header_hash, height_hint).await })
+	) -> impl Future<Output = BlockSourceResult<BlockHeaderData>> + Send + 'a {
+		self.bitcoind_rpc_client.get_header(header_hash, height_hint)
 	}
 
 	fn get_block<'a>(
 		&'a self, header_hash: &'a BlockHash,
-	) -> AsyncBlockSourceResult<'a, BlockData> {
-		Box::pin(async move { self.bitcoind_rpc_client.get_block(header_hash).await })
+	) -> impl Future<Output = BlockSourceResult<BlockData>> + Send + 'a {
+		self.bitcoind_rpc_client.get_block(header_hash)
 	}
 
-	fn get_best_block<'a>(&'a self) -> AsyncBlockSourceResult<(BlockHash, Option<u32>)> {
-		Box::pin(async move { self.bitcoind_rpc_client.get_best_block().await })
+	fn get_best_block<'a>(
+		&'a self,
+	) -> impl Future<Output = BlockSourceResult<(BlockHash, Option<u32>)>> + Send + 'a {
+		self.bitcoind_rpc_client.get_best_block()
 	}
 }
 
 /// The minimum feerate we are allowed to send, as specify by LDK.
 const MIN_FEERATE: u32 = 253;
 
+/// Builds the URL bitcoind's JSON-RPC interface is listening on. LDK 0.3 dropped `HttpEndpoint` in
+/// favor of `RpcClient` taking the base URL directly.
+fn rpc_url(host: &str, port: u16) -> String {
+	format!("http://{}:{}", host, port)
+}
+
 impl BitcoindClient {
 	pub(crate) async fn new(
 		host: String, port: u16, rpc_user: String, rpc_password: String, network: Network,
 		handle: Handle, logger: Arc<FilesystemLogger>,
 	) -> std::io::Result<Self> {
-		let http_endpoint = HttpEndpoint::for_host(host.clone()).with_port(port);
 		let rpc_credentials =
 			base64::encode(format!("{}:{}", rpc_user.clone(), rpc_password.clone()));
-		let bitcoind_rpc_client = RpcClient::new(&rpc_credentials, http_endpoint);
+		let bitcoind_rpc_client = RpcClient::new(&rpc_credentials, rpc_url(&host, port));
 		let _dummy = bitcoind_rpc_client
 			.call_method::<BlockchainInfo>("getblockchaininfo", &vec![])
 			.await
@@ -231,9 +237,8 @@ impl BitcoindClient {
 	}
 
 	pub fn get_new_rpc_client(&self) -> RpcClient {
-		let http_endpoint = HttpEndpoint::for_host(self.host.clone()).with_port(self.port);
 		let rpc_credentials = base64::encode(format!("{}:{}", self.rpc_user, self.rpc_password));
-		RpcClient::new(&rpc_credentials, http_endpoint)
+		RpcClient::new(&rpc_credentials, rpc_url(&self.host, self.port))
 	}
 
 	pub async fn create_raw_transaction(&self, outputs: Vec<HashMap<String, f64>>) -> RawTx {
@@ -313,6 +318,20 @@ impl BitcoindClient {
 			rpc_client.call_method::<ListUnspentResponse>("listunspent", &vec![]).await.unwrap()
 		}
 	}
+
+	pub fn get_wallet_transaction(&self, txid: Txid) -> impl Future<Output = Option<Transaction>> {
+		let txid_json = serde_json::json!(txid.to_string());
+		let rpc_client = self.get_new_rpc_client();
+		async move {
+			// Note that this uses `gettransaction` rather than `getrawtransaction` as
+			// the latter can only look up arbitrary confirmed transactions when
+			// bitcoind is run with `-txindex`.
+			let wallet_tx =
+				rpc_client.call_method::<WalletTx>("gettransaction", &[txid_json]).await.ok()?;
+			let tx_bytes = hex_utils::to_vec(&wallet_tx.0)?;
+			Transaction::consensus_decode(&mut tx_bytes.as_slice()).ok()
+		}
+	}
 }
 
 impl FeeEstimator for BitcoindClient {
@@ -322,7 +341,7 @@ impl FeeEstimator for BitcoindClient {
 }
 
 impl BroadcasterInterface for BitcoindClient {
-	fn broadcast_transactions(&self, txs: &[&Transaction]) {
+	fn broadcast_transactions(&self, txs: &[(&Transaction, TransactionType)]) {
 		// As of Bitcoin Core 28, using `submitpackage` allows us to broadcast multiple
 		// transactions at once and have them propagate through the network as a whole, avoiding
 		// some pitfalls with anchor channels where the first transaction doesn't make it into the
@@ -330,7 +349,8 @@ impl BroadcasterInterface for BitcoindClient {
 		// however, so we just use it unconditionally here.
 		// Sadly, Bitcoin Core has an arbitrary restriction on `submitpackage` - it must actually
 		// contain a package (see https://github.com/bitcoin/bitcoin/issues/31085).
-		let txn = txs.iter().map(|tx| encode::serialize_hex(tx)).collect::<Vec<_>>();
+		let txn = txs.iter().map(|(tx, _)| encode::serialize_hex(tx)).collect::<Vec<_>>();
+		let tx_types = txs.iter().map(|(_, ty)| ty.clone()).collect::<Vec<_>>();
 		let bitcoind_rpc_client = Arc::clone(&self.bitcoind_rpc_client);
 		let logger = Arc::clone(&self.logger);
 		self.main_runtime_handle.spawn(async move {
@@ -350,11 +370,12 @@ impl BroadcasterInterface for BitcoindClient {
 			match res {
 				Ok(_) => {}
 				Err(e) => {
-					let err_str = e.get_ref().unwrap().to_string();
+					let err_str = e.to_string();
 					log_error!(logger,
-						"Warning, failed to broadcast a transaction, this is likely okay but may indicate an error: {}\nTransactions: {:?}",
+						"Warning, failed to broadcast a transaction, this is likely okay but may indicate an error: {}\nTransactions: {:?}\nTypes: {:?}",
 						err_str,
-						txn);
+						txn,
+						tx_types);
 					print!("Warning, failed to broadcast a transaction, this is likely okay but may indicate an error: {}\n> ", err_str);
 				}
 			}
@@ -363,59 +384,56 @@ impl BroadcasterInterface for BitcoindClient {
 }
 
 impl ChangeDestinationSource for BitcoindClient {
-	fn get_change_destination_script<'a>(&'a self) -> AsyncResult<'a, ScriptBuf, ()> {
-		Box::pin(async move { Ok(self.get_new_address().await.script_pubkey()) })
+	async fn get_change_destination_script(&self) -> Result<ScriptBuf, ()> {
+		Ok(self.get_new_address().await.script_pubkey())
 	}
 }
 
 impl WalletSource for BitcoindClient {
-	fn list_confirmed_utxos<'a>(&'a self) -> AsyncResult<'a, Vec<Utxo>, ()> {
-		Box::pin(async move {
-			let utxos = self.list_unspent().await.0;
-			Ok(utxos
-				.into_iter()
-				.filter_map(|utxo| {
-					let outpoint = OutPoint { txid: utxo.txid, vout: utxo.vout };
-					let value = bitcoin::Amount::from_sat(utxo.amount);
-					match utxo.address.witness_program() {
-						Some(prog) if prog.is_p2wpkh() => {
-							WPubkeyHash::from_slice(prog.program().as_bytes())
-								.map(|wpkh| Utxo::new_v0_p2wpkh(outpoint, value, &wpkh))
-								.ok()
-						},
-						Some(prog) if prog.is_p2tr() => {
-							// TODO: Add `Utxo::new_v1_p2tr` upstream.
-							XOnlyPublicKey::from_slice(prog.program().as_bytes())
-								.map(|_| Utxo {
-									outpoint,
-									output: TxOut {
-										value,
-										script_pubkey: utxo.address.script_pubkey(),
-									},
-									satisfaction_weight: 1 /* empty script_sig */ * WITNESS_SCALE_FACTOR as u64 +
-										1 /* witness items */ + 1 /* schnorr sig len */ + 64, /* schnorr sig */
-								})
-								.ok()
-						},
-						_ => None,
-					}
-				})
-				.collect())
-		})
+	async fn list_confirmed_utxos(&self) -> Result<Vec<Utxo>, ()> {
+		let utxos = self.list_unspent().await.0;
+		Ok(utxos
+			.into_iter()
+			.filter_map(|utxo| {
+				let outpoint = OutPoint { txid: utxo.txid, vout: utxo.vout };
+				let value = bitcoin::Amount::from_sat(utxo.amount);
+				match utxo.address.witness_program() {
+					Some(prog) if prog.is_p2wpkh() => {
+						WPubkeyHash::from_slice(prog.program().as_bytes())
+							.map(|wpkh| Utxo::new_v0_p2wpkh(outpoint, value, &wpkh))
+							.ok()
+					},
+					Some(prog) if prog.is_p2tr() => {
+						XOnlyPublicKey::from_slice(prog.program().as_bytes())
+							.map(|xonly| {
+								// `listunspent` only ever hands us keyspend-able outputs from
+								// bitcoind's own wallet, so assuming the key is already tweaked
+								// is correct here.
+								let tweaked = TweakedPublicKey::dangerous_assume_tweaked(xonly);
+								Utxo::new_v1_p2tr(outpoint, value, tweaked)
+							})
+							.ok()
+					},
+					_ => None,
+				}
+			})
+			.collect())
 	}
 
-	fn get_change_script<'a>(&'a self) -> AsyncResult<'a, ScriptBuf, ()> {
-		Box::pin(async move { Ok(self.get_new_address().await.script_pubkey()) })
+	async fn get_prevtx(&self, outpoint: OutPoint) -> Result<Transaction, ()> {
+		self.get_wallet_transaction(outpoint.txid).await.ok_or(())
 	}
 
-	fn sign_psbt<'a>(&'a self, tx: Psbt) -> AsyncResult<'a, Transaction, ()> {
-		Box::pin(async move {
-			let mut tx_bytes = Vec::new();
-			let _ = tx.unsigned_tx.consensus_encode(&mut tx_bytes).map_err(|_| ());
-			let tx_hex = hex_utils::hex_str(&tx_bytes);
-			let signed_tx = self.sign_raw_transaction_with_wallet(tx_hex).await;
-			let signed_tx_bytes = hex_utils::to_vec(&signed_tx.hex).ok_or(())?;
-			Transaction::consensus_decode(&mut signed_tx_bytes.as_slice()).map_err(|_| ())
-		})
+	async fn get_change_script(&self) -> Result<ScriptBuf, ()> {
+		Ok(self.get_new_address().await.script_pubkey())
+	}
+
+	async fn sign_psbt(&self, tx: Psbt) -> Result<Transaction, ()> {
+		let mut tx_bytes = Vec::new();
+		let _ = tx.unsigned_tx.consensus_encode(&mut tx_bytes).map_err(|_| ());
+		let tx_hex = hex_utils::hex_str(&tx_bytes);
+		let signed_tx = self.sign_raw_transaction_with_wallet(tx_hex).await;
+		let signed_tx_bytes = hex_utils::to_vec(&signed_tx.hex).ok_or(())?;
+		Transaction::consensus_decode(&mut signed_tx_bytes.as_slice()).map_err(|_| ())
 	}
 }

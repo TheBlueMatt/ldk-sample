@@ -1,31 +1,34 @@
 use crate::disk::{INBOUND_PAYMENTS_FNAME, OUTBOUND_PAYMENTS_FNAME};
 use crate::hex_utils;
 use crate::{
-	ChainMonitor, ChannelManager, HTLCStatus, InboundPaymentInfoStorage, MillisatAmount,
-	NetworkGraph, OutboundPaymentInfoStorage, PaymentInfo, PeerManager,
+	ChainMonitor, ChannelManager, HTLCStatus, HrnResolver, InboundPaymentInfoStorage,
+	MillisatAmount, NetworkGraph, OutboundPaymentInfoStorage, PaymentInfo, PeerManager,
 };
 use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::Hash;
 use bitcoin::network::Network;
 use bitcoin::secp256k1::PublicKey;
+use bitcoin_payment_instructions::{
+	PaymentInstructions, PaymentMethod, PossiblyResolvedPaymentMethod,
+};
 use lightning::chain::channelmonitor::Balance;
 use lightning::ln::channelmanager::{
-	Bolt11InvoiceParameters, OptionalOfferPaymentParams, PaymentId, RecipientOnionFields, Retry,
+	Bolt11InvoiceParameters, OptionalBolt11PaymentParams, OptionalOfferPaymentParams, PaymentId,
 };
 use lightning::ln::msgs::SocketAddress;
+use lightning::ln::outbound_payment::{RecipientOnionFields, Retry};
 use lightning::ln::types::ChannelId;
-use lightning::offers::offer::{self, Offer};
+use lightning::offers::offer::{self, Offer, OfferFromHrn};
 use lightning::onion_message::dns_resolution::HumanReadableName;
-use lightning::onion_message::messenger::Destination;
 use lightning::routing::gossip::NodeId;
-use lightning::routing::router::{PaymentParameters, RouteParameters, RouteParametersConfig};
+use lightning::routing::router::{PaymentParameters, RouteParameters};
 use lightning::sign::{EntropySource, KeysManager};
-use lightning::types::payment::{PaymentHash, PaymentPreimage};
+use lightning::types::payment::PaymentPreimage;
 use lightning::util::config::{ChannelHandshakeConfig, ChannelHandshakeLimits, UserConfig};
 use lightning::util::persist::KVStore;
 use lightning::util::ser::Writeable;
 use lightning_invoice::Bolt11Invoice;
-use lightning_persister::fs_store::FilesystemStore;
+use lightning_persister::fs_store::v1::FilesystemStore;
 use std::env;
 use std::io::Write;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -52,6 +55,7 @@ pub(crate) async fn poll_for_user_input(
 	chain_monitor: Arc<ChainMonitor>, keys_manager: Arc<KeysManager>,
 	network_graph: Arc<NetworkGraph>, inbound_payments: Arc<Mutex<InboundPaymentInfoStorage>>,
 	outbound_payments: Arc<Mutex<OutboundPaymentInfoStorage>>, fs_store: Arc<FilesystemStore>,
+	hrn_resolver: Arc<HrnResolver>, network: Network,
 ) {
 	println!(
 		"LDK startup successful. Enter \"help\" to view available commands. Press Ctrl-D to quit."
@@ -232,73 +236,7 @@ pub(crate) async fn poll_for_user_input(
 							println!("ERROR: Failed to pay: {:?}", pay);
 						}
 					} else if let Ok(hrn) = HumanReadableName::from_encoded(invoice_str) {
-						let random_bytes = keys_manager.get_secure_random_bytes();
-						let payment_id = PaymentId(random_bytes);
-
-						if user_provided_amt.is_none() {
-							println!("Can't pay to a human-readable-name without an amount");
-							continue;
-						}
-
-						// We need some nodes that will resolve DNS for us in order to pay a Human
-						// Readable Name. They don't need to be trusted, but until onion message
-						// forwarding is widespread we'll directly connect to them, revealing who
-						// we intend to pay.
-						let mut dns_resolvers = Vec::new();
-						for (node_id, node) in network_graph.read_only().nodes().unordered_iter() {
-							if let Some(info) = &node.announcement_info {
-								// Sadly, 31 nodes currently squat on the DNS Resolver feature bit
-								// without speaking it.
-								// Its unclear why they're doing so, but none of them currently
-								// also have the onion messaging feature bit set, so here we check
-								// for both.
-								let supports_dns = info.features().supports_dns_resolution();
-								let supports_om = info.features().supports_onion_messages();
-								if supports_dns && supports_om {
-									if let Ok(pubkey) = node_id.as_pubkey() {
-										dns_resolvers.push(Destination::Node(pubkey));
-									}
-								}
-							}
-							if dns_resolvers.len() > 5 {
-								break;
-							}
-						}
-						if dns_resolvers.is_empty() {
-							println!(
-								"Failed to find any DNS resolving nodes, check your network graph is synced"
-							);
-							continue;
-						}
-
-						let amt_msat = user_provided_amt.unwrap();
-						outbound_payments.lock().unwrap().payments.insert(
-							payment_id,
-							PaymentInfo {
-								preimage: None,
-								secret: None,
-								status: HTLCStatus::Pending,
-								amt_msat: MillisatAmount(Some(amt_msat)),
-							},
-						);
-						fs_store
-							.write("", "", OUTBOUND_PAYMENTS_FNAME, outbound_payments.encode())
-							.await
-							.unwrap();
-
-						let params = OptionalOfferPaymentParams {
-							retry_strategy: Retry::Timeout(Duration::from_secs(10)),
-							..Default::default()
-						};
-						let pay = |a, b, c, d, e| {
-							channel_manager.pay_for_offer_from_human_readable_name(a, b, c, d, e)
-						};
-						let pay = pay(hrn, amt_msat, payment_id, params, dns_resolvers);
-						if pay.is_ok() {
-							println!("Payment in flight");
-						} else {
-							println!("ERROR: Failed to pay");
-						}
+						// TODO: Use bitcoin-payment-instructions instead of doing this by hand
 					} else {
 						match Bolt11Invoice::from_str(invoice_str) {
 							Ok(invoice) => {
@@ -822,7 +760,7 @@ async fn send_payment(
 	channel_manager: &ChannelManager, invoice: &Bolt11Invoice, required_amount_msat: Option<u64>,
 	outbound_payments: &Mutex<OutboundPaymentInfoStorage>, fs_store: &FilesystemStore,
 ) {
-	let payment_id = PaymentId((*invoice.payment_hash()).to_byte_array());
+	let payment_id = PaymentId(invoice.payment_hash().0);
 	let payment_secret = Some(*invoice.payment_secret());
 	let amt_msat = match (invoice.amount_milli_satoshis(), required_amount_msat) {
 		// pay_for_bolt11_invoice only validates that the amount we pay is >= the invoice's
@@ -859,13 +797,12 @@ async fn send_payment(
 	};
 	write_future.await.unwrap();
 
-	match channel_manager.pay_for_bolt11_invoice(
-		invoice,
-		payment_id,
-		required_amount_msat,
-		RouteParametersConfig::default(),
-		Retry::Timeout(Duration::from_secs(10)),
-	) {
+	let params = OptionalBolt11PaymentParams {
+		retry_strategy: Retry::Timeout(Duration::from_secs(10)),
+		..Default::default()
+	};
+	match channel_manager.pay_for_bolt11_invoice(invoice, payment_id, required_amount_msat, params)
+	{
 		Ok(_) => {
 			let payee_pubkey = invoice.recover_payee_pub_key();
 			println!("EVENT: initiated sending {} msats to {}", amt_msat, payee_pubkey);
@@ -912,7 +849,7 @@ async fn keysend<E: EntropySource>(
 	write_future.await.unwrap();
 	match channel_manager.send_spontaneous_payment(
 		Some(payment_preimage),
-		RecipientOnionFields::spontaneous_empty(),
+		RecipientOnionFields::spontaneous_empty(amt_msat),
 		payment_id,
 		route_params,
 		Retry::Timeout(Duration::from_secs(10)),
@@ -953,7 +890,7 @@ fn get_invoice(
 		},
 	};
 
-	let payment_hash = PaymentHash(invoice.payment_hash().to_byte_array());
+	let payment_hash = invoice.payment_hash();
 	inbound_payments.payments.insert(
 		payment_hash,
 		PaymentInfo {

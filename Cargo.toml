@@ -8,15 +8,20 @@ edition = "2018"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-lightning = { version = "0.2.0", features = ["dnssec"] }
-lightning-block-sync = { version = "0.2.0", features = [ "rpc-client", "tokio" ] }
-lightning-dns-resolver = { version = "0.3.0" }
-lightning-invoice = { version = "0.34.0" }
-lightning-net-tokio = { version = "0.2.0" }
-lightning-persister = { version = "0.2.0", features = [ "tokio" ] }
-lightning-background-processor = { version = "0.2.0" }
-lightning-rapid-gossip-sync = { version = "0.2.0" }
-lightning-macros = { version = "0.2.0" }
+lightning = { version = "0.3.0-beta1", features = ["dnssec"] }
+lightning-block-sync = { version = "0.3.0-beta1", features = [ "rpc-client", "tokio" ] }
+lightning-dns-resolver = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3.0-beta1" }
+lightning-invoice = { version = "0.35.0-beta1" }
+lightning-net-tokio = { version = "0.3.0-beta1" }
+lightning-persister = { version = "0.3.0-beta1", features = [ "tokio" ] }
+lightning-background-processor = { version = "0.3.0-beta1" }
+lightning-rapid-gossip-sync = { version = "0.3.0-beta1" }
+lightning-macros = { version = "0.2.1" }
+
+# LDK 0.3 removed `ChannelManager::pay_for_offer_from_human_readable_name` in favor of resolving BIP
+# 353 Human Readable Names out-of-band. We use `bitcoin-payment-instructions` for that, which has
+# not yet been released against LDK 0.3, so we take it from git.
+bitcoin-payment-instructions = { git = "https://git.rust-bitcoin.org/rust-bitcoin/bitcoin-payment-instructions" }
 
 base64 = "0.13.0"
 bitcoin = "0.32"
@@ -28,6 +33,15 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rand = "0.4"
 serde_json = { version = "1.0" }
 tokio = { version = "1", features = [ "io-util", "macros", "rt", "rt-multi-thread", "sync", "net", "time", "io-std" ] }
+
+# `lightning-dns-resolver` has not been released to crates.io for LDK 0.3 yet, so we pull it from
+# git above. Because it depends on the other LDK crates by path, we have to redirect those crates to
+# the same git tag, else we'd end up with two incompatible copies of each in the dependency tree.
+# These patches should be dropped once `lightning-dns-resolver` 0.4.0-beta1 is published.
+[patch.crates-io]
+lightning = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3.0-beta1" }
+lightning-types = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3.0-beta1" }
+lightning-invoice = { git = "https://github.com/lightningdevkit/rust-lightning", tag = "v0.3.0-beta1" }
 
 [profile.release]
 panic = "abort"

@@ -12,13 +12,13 @@ use bitcoin::blockdata::transaction::Transaction;
 use bitcoin::consensus::encode;
 use bitcoin::io;
 use bitcoin::network::Network;
-use bitcoin::BlockHash;
 use bitcoin_bech32::WitnessProgram;
+use bitcoin_payment_instructions::onion_message_resolver::LDKOnionMessageDNSSECHrnResolver;
 use disk::{INBOUND_PAYMENTS_FNAME, OUTBOUND_PAYMENTS_FNAME};
 use lightning::chain::{chainmonitor, ChannelMonitorUpdateStatus};
-use lightning::chain::{BestBlock, Filter};
-use lightning::events::bump_transaction::{BumpTransactionEventHandler, Wallet};
-use lightning::events::{Event, PaymentFailureReason, PaymentPurpose};
+use lightning::chain::{BlockLocator, Filter};
+use lightning::events::bump_transaction::BumpTransactionEventHandler;
+use lightning::events::{Event, HTLCLocator, PaymentFailureReason, PaymentPurpose};
 use lightning::ln::channelmanager::{self, RecentPaymentDetails};
 use lightning::ln::channelmanager::{
 	ChainParameters, ChannelManagerReadArgs, PaymentId, SimpleArcChannelManager,
@@ -27,7 +27,6 @@ use lightning::ln::msgs::DecodeError;
 use lightning::ln::peer_handler::{
 	IgnoringMessageHandler, MessageHandler, PeerManager as LdkPeerManager,
 };
-use lightning::ln::types::ChannelId;
 use lightning::onion_message::messenger::{
 	DefaultMessageRouter, OnionMessenger as LdkOnionMessenger,
 };
@@ -46,17 +45,20 @@ use lightning::util::persist::{
 };
 use lightning::util::ser::{Readable, ReadableArgs, Writeable, Writer};
 use lightning::util::sweep as ldk_sweep;
+use lightning::util::wallet_utils::Wallet;
 use lightning::{chain, impl_writeable_tlv_based, impl_writeable_tlv_based_enum};
 use lightning_background_processor::{process_events_async, GossipSync, NO_LIQUIDITY_MANAGER};
 use lightning_block_sync::gossip::TokioSpawner;
-use lightning_block_sync::{init, poll, SpvClient, UnboundedCache};
+use lightning_block_sync::{init, poll, HeaderCache, SpvClient};
 use lightning_dns_resolver::OMDomainResolver;
 use lightning_net_tokio::SocketDescriptor;
-use lightning_persister::fs_store::FilesystemStore;
+// TODO: Convert to v2 FilesystemStore
+use lightning_persister::fs_store::v1::FilesystemStore;
 use rand::{thread_rng, Rng};
 use std::collections::HashMap as StdHashMap;
 use std::convert::TryInto;
 use std::fmt;
+use std::fmt::Write as _;
 use std::fs;
 use std::fs::File;
 use std::io::{BufReader, Write};
@@ -154,7 +156,6 @@ type ChainMonitor = chainmonitor::ChainMonitor<
 pub(crate) type GossipVerifier = lightning_block_sync::gossip::GossipVerifier<
 	TokioSpawner,
 	Arc<lightning_block_sync::rpc::RpcClient>,
-	Arc<FilesystemLogger>,
 >;
 
 // Note that if you do not use an `OMDomainResolver` here you should use SimpleArcPeerManager
@@ -185,9 +186,12 @@ type OnionMessenger = LdkOnionMessenger<
 	Arc<DefaultMessageRouter<Arc<NetworkGraph>, Arc<FilesystemLogger>, Arc<KeysManager>>>,
 	Arc<ChannelManager>,
 	Arc<ChannelManager>,
-	Arc<OMDomainResolver<Arc<ChannelManager>>>,
+	Arc<OMDomainResolver<Arc<HrnResolver>>>,
 	IgnoringMessageHandler,
 >;
+
+pub(crate) type HrnResolver =
+	LDKOnionMessageDNSSECHrnResolver<Arc<NetworkGraph>, Arc<FilesystemLogger>>;
 
 pub(crate) type BumpTxEventHandler = BumpTransactionEventHandler<
 	Arc<BitcoindClient>,
@@ -444,8 +448,8 @@ fn handle_ldk_events<'a>(
 				// We don't use the manual invoice payment logic, so this event should never be seen.
 			},
 			Event::PaymentForwarded {
-				prev_channel_id,
-				next_channel_id,
+				prev_htlcs,
+				next_htlcs,
 				total_fee_earned_msat,
 				claim_from_onchain_tx,
 				outbound_amount_forwarded_msat,
@@ -455,66 +459,56 @@ fn handle_ldk_events<'a>(
 				let nodes = read_only_network_graph.nodes();
 				let channels = channel_manager.list_channels();
 
-				let node_str = |channel_id: &Option<ChannelId>| match channel_id {
-					None => String::new(),
-					Some(channel_id) => match channels.iter().find(|c| c.channel_id == *channel_id)
-					{
-						None => String::new(),
-						Some(channel) => {
+				let write_htlcs = |msg: &mut String, htlcs: &[HTLCLocator]| {
+					for (idx, htlc) in htlcs.iter().enumerate() {
+						if idx != 0 {
+							msg.push_str(", ");
+						}
+						if let Some(channel) =
+							channels.iter().find(|c| c.channel_id == htlc.channel_id)
+						{
 							match nodes.get(&NodeId::from_pubkey(&channel.counterparty.node_id)) {
-								None => "private node".to_string(),
+								None => msg.push_str("private node"),
 								Some(node) => match &node.announcement_info {
-									None => "unnamed node".to_string(),
+									None => msg.push_str("unnamed node"),
 									Some(announcement) => {
-										format!("node {}", announcement.alias())
+										let _ = write!(msg, "node {}", announcement.alias());
 									},
 								},
 							}
-						},
-					},
+						}
+						let _ = write!(msg, " with channel {}", htlc.channel_id);
+					}
 				};
-				let channel_str = |channel_id: &Option<ChannelId>| {
-					channel_id
-						.map(|channel_id| format!(" with channel {}", channel_id))
-						.unwrap_or_default()
-				};
-				let from_prev_str = format!(
-					" from {}{}",
-					node_str(&prev_channel_id),
-					channel_str(&prev_channel_id),
-				);
-				let to_next_str =
-					format!(" to {}{}", node_str(&next_channel_id), channel_str(&next_channel_id));
 
-				let from_onchain_str = if claim_from_onchain_tx {
+				let mut msg = String::new();
+				let _ = write!(
+					msg,
+					"\nEVENT: Forwarded payment for {} msat from ",
+					outbound_amount_forwarded_msat
+				);
+				write_htlcs(&mut msg, &prev_htlcs);
+				msg.push_str(" to ");
+				write_htlcs(&mut msg, &next_htlcs);
+				if let Some(fee_earned) = total_fee_earned_msat {
+					let _ = write!(msg, ", earning {} msat ", fee_earned);
+				} else {
+					msg.push_str(", claiming onchain ");
+				}
+				msg.push_str(if claim_from_onchain_tx {
 					"from onchain downstream claim"
 				} else {
 					"from HTLC fulfill message"
-				};
-				let amt_args = if let Some(v) = outbound_amount_forwarded_msat {
-					format!("{}", v)
-				} else {
-					"?".to_string()
-				};
-				if let Some(fee_earned) = total_fee_earned_msat {
-					println!(
-						"\nEVENT: Forwarded payment for {} msat{}{}, earning {} msat {}",
-						amt_args, from_prev_str, to_next_str, fee_earned, from_onchain_str
-					);
-				} else {
-					println!(
-						"\nEVENT: Forwarded payment for {} msat{}{}, claiming onchain {}",
-						amt_args, from_prev_str, to_next_str, from_onchain_str
-					);
-				}
+				});
+				println!("{}", msg);
 				print!("> ");
 				std::io::stdout().flush().unwrap();
 			},
 			Event::HTLCHandlingFailed { .. } => {},
-			Event::SpendableOutputs { outputs, channel_id } => {
+			Event::SpendableOutputs { outputs, channel_id, counterparty_node_id } => {
 				output_sweeper
 					.0
-					.track_spendable_outputs(outputs, channel_id, false, None)
+					.track_spendable_outputs(outputs, channel_id, counterparty_node_id, false, None)
 					.await
 					.unwrap();
 			},
@@ -707,6 +701,7 @@ async fn start_ldk() {
 		persister,
 		Arc::clone(&keys_manager),
 		keys_manager.get_peer_storage_key(),
+		true,
 	));
 
 	// Step 8: Poll for the best chain tip, which may be used by the channel manager & spv client
@@ -743,7 +738,6 @@ async fn start_ldk() {
 	let mut user_config = UserConfig::default();
 	user_config.channel_handshake_limits.force_announced_channel_preference = false;
 	user_config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx = true;
-	user_config.manually_accept_inbound_channels = true;
 	let mut restarting_node = true;
 	let (channel_manager_blockhash, channel_manager) = {
 		if let Ok(f) = fs::File::open(format!("{}/manager", ldk_data_dir.clone())) {
@@ -764,13 +758,12 @@ async fn start_ldk() {
 				user_config,
 				channel_monitor_references,
 			);
-			<(BlockHash, ChannelManager)>::read(&mut BufReader::new(f), read_args).unwrap()
+			<(BlockLocator, ChannelManager)>::read(&mut BufReader::new(f), read_args).unwrap()
 		} else {
 			// We're starting a fresh node.
 			restarting_node = false;
 
-			let polled_best_block = polled_chain_tip.to_best_block();
-			let polled_best_block_hash = polled_best_block.block_hash;
+			let polled_best_block = polled_chain_tip.to_block_locator();
 			let chain_params =
 				ChainParameters { network: args.network, best_block: polled_best_block };
 			let fresh_channel_manager = channelmanager::ChannelManager::new(
@@ -787,7 +780,7 @@ async fn start_ldk() {
 				chain_params,
 				cur.as_secs() as u32,
 			);
-			(polled_best_block_hash, fresh_channel_manager)
+			(polled_best_block, fresh_channel_manager)
 		}
 	};
 
@@ -824,7 +817,7 @@ async fn start_ldk() {
 				logger.clone(),
 			);
 			let mut reader = io::Cursor::new(&mut bytes);
-			<(BestBlock, OutputSweeper)>::read(&mut reader, read_args)
+			<(BlockLocator, OutputSweeper)>::read(&mut reader, read_args)
 				.expect("Failed to deserialize OutputSweeper")
 		},
 		Err(e) => panic!("Failed to read OutputSweeper with {}", e),
@@ -832,17 +825,16 @@ async fn start_ldk() {
 
 	// Step 13: Sync ChannelMonitors, ChannelManager and OutputSweeper to chain tip
 	let mut chain_listener_channel_monitors = Vec::new();
-	let mut cache = UnboundedCache::new();
-	let chain_tip = if restarting_node {
+	let (cache, chain_tip) = if restarting_node {
 		let mut chain_listeners = vec![
 			(channel_manager_blockhash, &channel_manager as &(dyn chain::Listen + Send + Sync)),
-			(sweeper_best_block.block_hash, &output_sweeper as &(dyn chain::Listen + Send + Sync)),
+			(sweeper_best_block, &output_sweeper as &(dyn chain::Listen + Send + Sync)),
 		];
 
-		for (blockhash, channel_monitor) in channelmonitors.drain(..) {
+		for (block_locator, channel_monitor) in channelmonitors.drain(..) {
 			let funding_txo = channel_monitor.get_funding_txo();
 			chain_listener_channel_monitors.push((
-				blockhash,
+				block_locator,
 				(channel_monitor, broadcaster.clone(), fee_estimator.clone(), logger.clone()),
 				funding_txo,
 			));
@@ -855,16 +847,11 @@ async fn start_ldk() {
 			));
 		}
 
-		init::synchronize_listeners(
-			bitcoind_client.as_ref(),
-			args.network,
-			&mut cache,
-			chain_listeners,
-		)
-		.await
-		.unwrap()
+		init::synchronize_listeners(bitcoind_client.as_ref(), args.network, chain_listeners)
+			.await
+			.unwrap()
 	} else {
-		polled_chain_tip
+		(HeaderCache::new(), polled_chain_tip)
 	};
 
 	// Step 14: Give ChannelMonitors to ChainMonitor
@@ -878,19 +865,23 @@ async fn start_ldk() {
 		);
 	}
 
-	// Step 15: Optional: Initialize the P2PGossipSync
-	let gossip_sync =
-		Arc::new(P2PGossipSync::new(Arc::clone(&network_graph), None, Arc::clone(&logger)));
+	// Step 15: Optional: Initialize the P2PGossipSync with a GossipVerifier
+	let utxo_lookup = Arc::new(GossipVerifier::new(
+		Arc::clone(&bitcoind_client.bitcoind_rpc_client),
+		TokioSpawner,
+	));
+	let gossip_sync = Arc::new(P2PGossipSync::new(
+		Arc::clone(&network_graph),
+		Some(utxo_lookup),
+		Arc::clone(&logger),
+	));
 
 	// Step 16 an OMDomainResolver as a service to other nodes
-	// As a service to other LDK users, using an `OMDomainResolver` allows others to resolve BIP
-	// 353 Human Readable Names for others, providing them DNSSEC proofs over lightning onion
-	// messages. Doing this only makes sense for a always-online public routing node, and doesn't
-	// provide you any direct value, but its nice to offer the service for others.
 	let channel_manager: Arc<ChannelManager> = Arc::new(channel_manager);
 	let resolver = "8.8.8.8:53".to_socket_addrs().unwrap().next().unwrap();
+	let hrn_resolver: Arc<HrnResolver> = Arc::new(HrnResolver::new(Arc::clone(&network_graph)));
 	let domain_resolver =
-		Arc::new(OMDomainResolver::new(resolver, Some(Arc::clone(&channel_manager))));
+		Arc::new(OMDomainResolver::new(resolver, Some(Arc::clone(&hrn_resolver))));
 
 	// Step 17: Initialize the PeerManager
 	let onion_messenger: Arc<OnionMessenger> = Arc::new(OnionMessenger::new(
@@ -922,14 +913,10 @@ async fn start_ldk() {
 		Arc::clone(&keys_manager),
 	));
 
-	// Install a GossipVerifier in in the P2PGossipSync
-	let utxo_lookup = GossipVerifier::new(
-		Arc::clone(&bitcoind_client.bitcoind_rpc_client),
-		TokioSpawner,
-		Arc::clone(&gossip_sync),
-		Arc::clone(&peer_manager),
-	);
-	gossip_sync.add_utxo_lookup(Some(Arc::new(utxo_lookup)));
+	let resolver_peer_manager = Arc::clone(&peer_manager);
+	hrn_resolver.register_post_queue_action(Box::new(move || {
+		resolver_peer_manager.process_events();
+	}));
 
 	// ## Running LDK
 	// Step 18: Initialize networking
@@ -969,7 +956,7 @@ async fn start_ldk() {
 		let chain_poller = poll::ChainPoller::new(bitcoind_block_source.as_ref(), network);
 		let chain_listener =
 			(chain_monitor_listener, &(channel_manager_listener, output_sweeper_listener));
-		let mut spv_client = SpvClient::new(chain_tip, chain_poller, &mut cache, &chain_listener);
+		let mut spv_client = SpvClient::new(chain_tip, chain_poller, cache, &chain_listener);
 		loop {
 			spv_client.poll_best_tip().await.unwrap();
 			tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1159,6 +1146,7 @@ async fn start_ldk() {
 	));
 
 	// Start the CLI.
+	let cli_network = network;
 	let cli_channel_manager = Arc::clone(&channel_manager);
 	let cli_chain_monitor = Arc::clone(&chain_monitor);
 	let cli_fs_store = Arc::clone(&fs_store);
@@ -1172,6 +1160,8 @@ async fn start_ldk() {
 		inbound_payments,
 		outbound_payments,
 		cli_fs_store,
+		hrn_resolver,
+		cli_network,
 	));
 
 	// Exit if either CLI polling exits or the background processor exits (which shouldn't happen
