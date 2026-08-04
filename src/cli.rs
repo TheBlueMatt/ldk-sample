@@ -8,9 +8,8 @@ use bitcoin::hashes::sha256::Hash as Sha256;
 use bitcoin::hashes::Hash;
 use bitcoin::network::Network;
 use bitcoin::secp256k1::PublicKey;
-use bitcoin_payment_instructions::{
-	PaymentInstructions, PaymentMethod, PossiblyResolvedPaymentMethod,
-};
+use bitcoin_payment_instructions::amount::Amount;
+use bitcoin_payment_instructions::{PaymentInstructions, PaymentMethod};
 use lightning::chain::channelmonitor::Balance;
 use lightning::ln::channelmanager::{
 	Bolt11InvoiceParameters, OptionalBolt11PaymentParams, OptionalOfferPaymentParams, PaymentId,
@@ -18,8 +17,7 @@ use lightning::ln::channelmanager::{
 use lightning::ln::msgs::SocketAddress;
 use lightning::ln::outbound_payment::{RecipientOnionFields, Retry};
 use lightning::ln::types::ChannelId;
-use lightning::offers::offer::{self, Offer, OfferFromHrn};
-use lightning::onion_message::dns_resolution::HumanReadableName;
+use lightning::offers::offer::OfferFromHrn;
 use lightning::routing::gossip::NodeId;
 use lightning::routing::router::{PaymentParameters, RouteParameters};
 use lightning::sign::{EntropySource, KeysManager};
@@ -151,12 +149,12 @@ pub(crate) async fn poll_for_user_input(
 					);
 				},
 				"sendpayment" => {
-					let invoice_str = words.next();
-					if invoice_str.is_none() {
-						println!("ERROR: sendpayment requires an invoice: `sendpayment <invoice> [amount_msat]`");
+					let instructions_str = words.next();
+					if instructions_str.is_none() {
+						println!("ERROR: sendpayment requires payment instructions: `sendpayment <instructions> [amount_msat]`");
 						continue;
 					}
-					let invoice_str = invoice_str.unwrap();
+					let instructions_str = instructions_str.unwrap();
 
 					let mut user_provided_amt: Option<u64> = None;
 					if let Some(amt_msat_str) = words.next() {
@@ -169,47 +167,111 @@ pub(crate) async fn poll_for_user_input(
 						};
 					}
 
-					if let Ok(offer) = Offer::from_str(invoice_str) {
-						let random_bytes = keys_manager.get_secure_random_bytes();
-						let payment_id = PaymentId(random_bytes);
+					const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(10);
 
-						let amt_msat = match (offer.amount(), user_provided_amt) {
-							(Some(offer::Amount::Bitcoin { amount_msats }), _) => amount_msats,
-							(_, Some(amt)) => amt,
-							(amt, _) => {
-								println!("ERROR: Cannot process non-Bitcoin-denominated offer value {:?}", amt);
-								continue;
-							},
-						};
-						if user_provided_amt.is_some() && user_provided_amt != Some(amt_msat) {
-							println!("Amount didn't match offer of {}msat", amt_msat);
+					let parse = PaymentInstructions::parse(
+						instructions_str,
+						network,
+						&*hrn_resolver,
+						false,
+					);
+					let instructions = match tokio::time::timeout(RESOLUTION_TIMEOUT, parse).await {
+						Err(_) => {
+							println!("ERROR: Timed out resolving {}", instructions_str);
 							continue;
-						}
+						},
+						Ok(Err(e)) => {
+							println!("ERROR: Failed to parse payment instructions: {:?}", e);
+							continue;
+						},
+						Ok(Ok(instructions)) => instructions,
+					};
 
-						while user_provided_amt.is_none() {
-							print!("Paying offer for {} msat. Continue (Y/N)? >", amt_msat);
-							std::io::stdout().flush().unwrap();
-
-							let line = match input.next_line().await {
-								Ok(Some(l)) => l,
-								Err(e) => {
-									println!("ERROR: {}", e);
-									break 'read_command;
-								},
-								Ok(None) => {
-									println!("ERROR: End of stdin");
-									break 'read_command;
+					let instructions = match instructions {
+						PaymentInstructions::FixedAmount(instructions) => instructions,
+						PaymentInstructions::ConfigurableAmount(instructions) => {
+							let amt_msat = match user_provided_amt {
+								Some(amt_msat) => amt_msat,
+								None => {
+									println!("ERROR: These payment instructions require an amount: `sendpayment <instructions> <amount_msat>`");
+									continue;
 								},
 							};
+							let amt = match Amount::from_milli_sats(amt_msat) {
+								Ok(amt) => amt,
+								Err(()) => {
+									println!("ERROR: {} is not a valid amount in msat", amt_msat);
+									continue;
+								},
+							};
+							let set_amount = instructions.set_amount(amt, &*hrn_resolver);
+							match tokio::time::timeout(RESOLUTION_TIMEOUT, set_amount).await {
+								Err(_) => {
+									println!("ERROR: Timed out resolving {}", instructions_str);
+									continue;
+								},
+								Ok(Err(e)) => {
+									println!("ERROR: Failed to pay {} msat: {}", amt_msat, e);
+									continue;
+								},
+								Ok(Ok(instructions)) => instructions,
+							}
+						},
+					};
 
-							if line.starts_with("Y") {
-								break;
-							}
-							if line.starts_with("N") {
-								continue 'read_command;
-							}
+					let amt_msat = match (instructions.ln_payment_amount(), user_provided_amt) {
+						(Some(amt), Some(user_amt)) if amt.milli_sats() != user_amt => {
+							println!("Amount didn't match the {}msat requested", amt.milli_sats());
+							continue;
+						},
+						(Some(amt), _) => amt.milli_sats(),
+						(None, Some(user_amt)) => user_amt,
+						(None, None) => {
+							println!("ERROR: Need an amount to pay these payment instructions");
+							continue;
+						},
+					};
+
+					// If the user didn't tell us how much to pay, confirm the amount the payment
+					// instructions ask for before we send anything.
+					while user_provided_amt.is_none() {
+						print!("Paying {} msat. Continue (Y/N)? >", amt_msat);
+						std::io::stdout().flush().unwrap();
+
+						let line = match input.next_line().await {
+							Ok(Some(l)) => l,
+							Err(e) => {
+								println!("ERROR: {}", e);
+								break 'read_command;
+							},
+							Ok(None) => {
+								println!("ERROR: End of stdin");
+								break 'read_command;
+							},
+						};
+
+						if line.starts_with("Y") {
+							break;
 						}
+						if line.starts_with("N") {
+							continue 'read_command;
+						}
+					}
 
+					// We're a lightning-only wallet, so we ignore any on-chain (or other) methods
+					// the recipient may also have offered, preferring BOLT 12 over BOLT 11.
+					let mut bolt11 = None;
+					let mut bolt12 = None;
+					for method in instructions.methods() {
+						match method {
+							PaymentMethod::LightningBolt12(offer) => bolt12 = Some(offer),
+							PaymentMethod::LightningBolt11(invoice) => bolt11 = Some(invoice),
+							_ => {},
+						}
+					}
+
+					if let Some(offer) = bolt12 {
+						let payment_id = PaymentId(keys_manager.get_secure_random_bytes());
 						outbound_payments.lock().unwrap().payments.insert(
 							payment_id,
 							PaymentInfo {
@@ -228,31 +290,35 @@ pub(crate) async fn poll_for_user_input(
 							retry_strategy: Retry::Timeout(Duration::from_secs(10)),
 							..Default::default()
 						};
-						let amt = Some(amt_msat);
-						let pay = channel_manager.pay_for_offer(&offer, amt, payment_id, params);
+						// Where the offer came from a BIP 353 name, paying via
+						// `pay_for_offer_from_hrn` commits to that name in the `InvoiceRequest`,
+						// letting the recipient see which of their names we were paying.
+						let pay = if let Some(hrn) = instructions.human_readable_name() {
+							let offer = OfferFromHrn { offer: offer.clone(), hrn: *hrn };
+							channel_manager
+								.pay_for_offer_from_hrn(&offer, amt_msat, payment_id, params)
+						} else {
+							let amt = Some(amt_msat);
+							channel_manager.pay_for_offer(offer, amt, payment_id, params)
+						};
 						if pay.is_ok() {
 							println!("Payment in flight");
 						} else {
 							println!("ERROR: Failed to pay: {:?}", pay);
 						}
-					} else if let Ok(hrn) = HumanReadableName::from_encoded(invoice_str) {
-						// TODO: Use bitcoin-payment-instructions instead of doing this by hand
+					} else if let Some(invoice) = bolt11 {
+						send_payment(
+							&channel_manager,
+							invoice,
+							amt_msat,
+							&outbound_payments,
+							&*fs_store,
+						)
+						.await
 					} else {
-						match Bolt11Invoice::from_str(invoice_str) {
-							Ok(invoice) => {
-								send_payment(
-									&channel_manager,
-									&invoice,
-									user_provided_amt,
-									&outbound_payments,
-									&*fs_store,
-								)
-								.await
-							},
-							Err(e) => {
-								println!("ERROR: invalid invoice: {:?}", e);
-							},
-						}
+						println!(
+							"ERROR: Payment instructions didn't include a lightning payment method"
+						);
 					}
 				},
 				"keysend" => {
@@ -527,7 +593,9 @@ fn help() {
 	println!("      disconnectpeer <peer_pubkey>");
 	println!("      listpeers");
 	println!("\n  Payments:");
-	println!("      sendpayment <invoice|offer|human readable name> [<amount_msat>]");
+	println!(
+		"      sendpayment <invoice|offer|bitcoin: URI|human readable name|LN-Address> [<amount_msat>]"
+	);
 	println!("      keysend <dest_pubkey> <amt_msats>");
 	println!("      listpayments");
 	println!("\n  Invoices:");
@@ -756,32 +824,14 @@ fn open_channel(
 	}
 }
 
+/// Pays the given invoice for `amt_msat`, which the caller must already have reconciled against
+/// any amount the invoice itself commits to.
 async fn send_payment(
-	channel_manager: &ChannelManager, invoice: &Bolt11Invoice, required_amount_msat: Option<u64>,
+	channel_manager: &ChannelManager, invoice: &Bolt11Invoice, amt_msat: u64,
 	outbound_payments: &Mutex<OutboundPaymentInfoStorage>, fs_store: &FilesystemStore,
 ) {
 	let payment_id = PaymentId(invoice.payment_hash().0);
 	let payment_secret = Some(*invoice.payment_secret());
-	let amt_msat = match (invoice.amount_milli_satoshis(), required_amount_msat) {
-		// pay_for_bolt11_invoice only validates that the amount we pay is >= the invoice's
-		// required amount, not that its equal (to allow for overpayment). As that is somewhat
-		// surprising, here we check and reject all disagreements in amount.
-		(Some(inv_amt), Some(req_amt)) if inv_amt != req_amt => {
-			println!(
-				"Amount didn't match invoice value of {}msat",
-				invoice.amount_milli_satoshis().unwrap_or(0)
-			);
-			print!("> ");
-			return;
-		},
-		(Some(inv_amt), _) => inv_amt,
-		(_, Some(req_amt)) => req_amt,
-		(None, None) => {
-			println!("Need an amount to pay an amountless invoice");
-			print!("> ");
-			return;
-		},
-	};
 	let write_future = {
 		let mut outbound_payments = outbound_payments.lock().unwrap();
 		outbound_payments.payments.insert(
@@ -801,8 +851,8 @@ async fn send_payment(
 		retry_strategy: Retry::Timeout(Duration::from_secs(10)),
 		..Default::default()
 	};
-	match channel_manager.pay_for_bolt11_invoice(invoice, payment_id, required_amount_msat, params)
-	{
+	let amt = Some(amt_msat);
+	match channel_manager.pay_for_bolt11_invoice(invoice, payment_id, amt, params) {
 		Ok(_) => {
 			let payee_pubkey = invoice.recover_payee_pub_key();
 			println!("EVENT: initiated sending {} msats to {}", amt_msat, payee_pubkey);
